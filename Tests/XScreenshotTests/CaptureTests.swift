@@ -463,7 +463,7 @@ func pinButtonCompletesTheSelectedRegionWithEditableAnnotations() throws {
 
     let savedRegion = try #require(pinnedRegion)
     let editor = SelectionView(snapshot: snapshot, selectedRegion: savedRegion,
-                               markup: pinnedMarkup, editingPinnedScreenshot: true)
+                               markup: pinnedMarkup, pinnedToolbarBounds: view.bounds)
     let point = CGPoint(x: 50, y: 70)
     for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
         let event = try #require(NSEvent.mouseEvent(with: type, location: editor.convert(point, to: nil),
@@ -486,6 +486,41 @@ func pinButtonCompletesTheSelectedRegionWithEditableAnnotations() throws {
 
 @Test
 @MainActor
+func movedPinEditsInPlaceWithTheToolbarInsideItsCurrentDisplay() throws {
+    let context = try #require(CGContext(data: nil, width: 1000, height: 800, bitsPerComponent: 8, bytesPerRow: 0,
+                                        space: CGColorSpaceCreateDeviceRGB(),
+                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    context.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: 1000, height: 800))
+    let snapshot = DisplaySnapshot(image: try #require(context.makeImage()), size: CGSize(width: 500, height: 400))
+    let region = CGRect(x: 40, y: 30, width: 200, height: 100)
+    let line = Markup(tool: .line, color: .red, points: [CGPoint(x: 50, y: 50), CGPoint(x: 100, y: 50)])
+    let capture = SelectedScreenshot(snapshot: snapshot, region: region, markup: [line],
+                                     screenRect: CGRect(x: 40, y: 270, width: 200, height: 100))
+    let destination = CGRect(x: -870, y: 150, width: 820, height: 560)
+    let draggedFrame = CGRect(x: -225, y: 165, width: 200, height: 100)
+    let viewport = destination.union(draggedFrame)
+    let moved = capture.positioned(at: draggedFrame, in: viewport)
+    #expect(moved.region == CGRect(x: 645, y: 445, width: 200, height: 100))
+    #expect(moved.markup == [line.offsetBy(dx: 605, dy: 415)])
+    #expect(moved.snapshot.pixelRect(for: moved.region) == snapshot.pixelRect(for: region))
+    let toolbarBounds = CGRect(origin: .zero, size: destination.size)
+    let editor = SelectionView(snapshot: moved.snapshot, selectedRegion: moved.region,
+                               markup: moved.markup, pinnedToolbarBounds: toolbarBounds)
+    let toolbar = try #require(editor.subviews.compactMap { $0 as? EditorToolbar }.first)
+    #expect(toolbarBounds.contains(toolbar.frame))
+    #expect(toolbar.frame.maxY == moved.region.minY - 10)
+    toolbar.onTool?(.line)
+    #expect(toolbarBounds.contains(toolbar.frame))
+    #expect(toolbar.frame.maxY == moved.region.minY - 10)
+    let bitmap = try renderPreview(of: editor)
+    #expect(try #require(bitmap.colorAt(x: 600, y: 475)).alphaComponent == 0)
+    #expect(try #require(bitmap.colorAt(x: 730, y: 490)).blueComponent > 0.95)
+    #expect(try #require(bitmap.colorAt(x: 680, y: 465)).redComponent > 0.8)
+}
+
+@Test
+@MainActor
 func pinnedScreenshotMenuUsesCurrentImageAndEditsKeepTheDraggedPosition() throws {
     _ = NSApplication.shared
     let context = try #require(CGContext(data: nil, width: 400, height: 400, bitsPerComponent: 8, bytesPerRow: 0,
@@ -493,7 +528,7 @@ func pinnedScreenshotMenuUsesCurrentImageAndEditsKeepTheDraggedPosition() throws
                                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
     let snapshot = DisplaySnapshot(image: try #require(context.makeImage()), size: CGSize(width: 200, height: 200))
     let region = CGRect(x: 20, y: 40, width: 90, height: 60)
-    let screenshot = SelectedScreenshot(snapshot: snapshot, region: region, markup: [], displayID: 0,
+    let screenshot = SelectedScreenshot(snapshot: snapshot, region: region, markup: [],
                                         screenRect: CGRect(x: 60, y: 80, width: 90, height: 60))
     let pin = PinnedScreenshot(screenshot: screenshot, image: try screenshot.export())
     #expect(pin.frame == screenshot.screenRect)
@@ -522,7 +557,7 @@ func pinnedScreenshotMenuUsesCurrentImageAndEditsKeepTheDraggedPosition() throws
 
     pin.setFrameOrigin(CGPoint(x: 150, y: 160))
     let edited = SelectedScreenshot(snapshot: snapshot, region: CGRect(x: 20, y: 40, width: 80, height: 50),
-                                    markup: [], displayID: 0, screenRect: CGRect(x: 60, y: 80, width: 96, height: 60))
+                                    markup: [], screenRect: CGRect(x: 60, y: 80, width: 96, height: 60))
     pin.update(screenshot: edited, image: try edited.export())
     #expect(pin.frame == CGRect(x: 150, y: 160, width: 96, height: 60))
     try choose("拷贝")

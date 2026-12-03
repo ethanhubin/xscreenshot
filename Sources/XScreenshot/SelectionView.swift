@@ -51,6 +51,7 @@ final class SelectionView: NSView {
     private let toolbar: EditorToolbar
     private let windows: [WindowSelection.Target]
     private let imageBounds: CGRect
+    private let pinnedToolbarBounds: CGRect?
     private var hoveredWindow: WindowSelection.Target?
     private var mirroredRegion: CGRect?
     private var region = CGRect.zero
@@ -68,11 +69,12 @@ final class SelectionView: NSView {
     private var dragDisplayLink: CADisplayLink?
 
     init(snapshot: DisplaySnapshot, selectedRegion: CGRect? = nil, markup initialMarkup: [Markup] = [],
-         editingPinnedScreenshot: Bool = false) {
-        toolbar = EditorToolbar(editingPinnedScreenshot: editingPinnedScreenshot)
-        preview = SelectionPreview(snapshot: snapshot)
+         pinnedToolbarBounds: CGRect? = nil) {
+        toolbar = EditorToolbar(editingPinnedScreenshot: pinnedToolbarBounds != nil)
+        preview = SelectionPreview(snapshot: snapshot, showsSurroundings: pinnedToolbarBounds == nil)
         windows = snapshot.windows
-        imageBounds = snapshot.imageBounds
+        imageBounds = snapshot.imageBounds.intersection(CGRect(origin: .zero, size: snapshot.size))
+        self.pinnedToolbarBounds = pinnedToolbarBounds
         markup = initialMarkup
         super.init(frame: CGRect(origin: .zero, size: snapshot.size))
         addTrackingArea(NSTrackingArea(rect: .zero,
@@ -111,7 +113,7 @@ final class SelectionView: NSView {
 
     // Matches the image crop and markup coordinate system.
     override var isFlipped: Bool { true }
-    override var isOpaque: Bool { true }
+    override var isOpaque: Bool { pinnedToolbarBounds == nil }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -341,7 +343,8 @@ final class SelectionView: NSView {
     private func presentRegion() {
         let selected = hoveredWindow?.region ?? mirroredRegion ?? region
         preview.updateRegion(selected, showHandles: isEditing && tool == .select,
-                             markupOffset: regionMoveOffset, showResolution: hoveredWindow != nil || mirroredRegion == nil)
+                             markupOffset: regionMoveOffset,
+                             showResolution: pinnedToolbarBounds == nil && (hoveredWindow != nil || mirroredRegion == nil))
     }
 
     private func presentMarkupSelection() {
@@ -563,6 +566,7 @@ final class SelectionView: NSView {
         if case .text = drag { return (.crosshair, nil) }
         if !toolbar.isHidden, toolbar.containsPanel(at: toolbar.convert(point, from: self)) { return (.arrow, nil) }
         if let input = textInput?.editor, input.frame.contains(point) { return (.iBeam, nil) }
+        if pinnedToolbarBounds != nil, !region.insetBy(dx: -7, dy: -7).contains(point) { return (.arrow, nil) }
         guard isEditing else { return (hoveredWindow?.region.contains(point) == true ? .pointingHand : .crosshair, nil) }
         if tool == .arrow, let control = markupHandle(at: point) {
             return (control.handle.cursor, .markup(control.handle))
@@ -593,21 +597,7 @@ final class SelectionView: NSView {
             let currentColor = textInput?.editor.markupColor ?? selectedColor ?? color
             toolbar.update(tool: tool, color: currentColor, canUndo: !history.isEmpty,
                            showsPalette: tool != .select || selectedMarkupIndex != nil)
-            let size = toolbar.preferredSize
-            let gap: CGFloat = 10
-            let bottom = max(gap, bounds.maxY - size.height - 4)
-            let below = min(region.maxY + gap, max(bottom, region.maxY + 1))
-            let above = region.minY - gap - size.height
-            let y = below + size.height <= bounds.maxY ? below : max(gap, above)
-            let x = max(gap, min(region.maxX - size.width, bounds.maxX - gap - size.width))
-            var frame = CGRect(origin: CGPoint(x: x, y: y), size: size)
-            let badge = preview.resolutionFrame
-            if frame.intersects(badge) {
-                let aboveBadge = badge.minY - gap - size.height
-                let belowBadge = min(badge.maxY + gap, bottom)
-                frame.origin.y = aboveBadge >= gap ? aboveBadge : max(gap, belowBadge)
-            }
-            toolbar.frame = frame
+            toolbar.frame = pinnedToolbarBounds.map { toolbar.frame(near: region, within: $0) } ?? captureToolbarFrame()
         }
         if let point {
             updateHandleFeedback(at: point)
@@ -616,6 +606,24 @@ final class SelectionView: NSView {
         } else {
             preview.highlightHandle(nil)
         }
+    }
+
+    private func captureToolbarFrame() -> CGRect {
+        let size = toolbar.preferredSize
+        let gap: CGFloat = 10
+        let bottom = max(gap, bounds.maxY - size.height - 4)
+        let below = min(region.maxY + gap, max(bottom, region.maxY + 1))
+        let above = region.minY - gap - size.height
+        let y = below + size.height <= bounds.maxY ? below : max(gap, above)
+        let x = max(gap, min(region.maxX - size.width, bounds.maxX - gap - size.width))
+        var frame = CGRect(origin: CGPoint(x: x, y: y), size: size)
+        let badge = preview.resolutionFrame
+        if frame.intersects(badge) {
+            let aboveBadge = badge.minY - gap - size.height
+            let belowBadge = min(badge.maxY + gap, bottom)
+            frame.origin.y = aboveBadge >= gap ? aboveBadge : max(gap, belowBadge)
+        }
+        return frame
     }
 
     private func textBox(from start: CGPoint, to point: CGPoint) -> CGRect? {

@@ -258,7 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func edit(_ pin: PinnedScreenshot) {
         guard !isPreparing, !selection.isActive, NSApp.modalWindow == nil else { return }
-        let opened = selection.edit(pin.screenshot, near: pin.screen, onCancel: { [weak pin] in
+        let opened = selection.edit(pin.screenshot, at: pin.frame, on: pin.screen, onCancel: { [weak pin] in
             pin?.orderFrontRegardless()
         }) { [weak self, weak pin] screenshot, action in
             guard let pin else { return }

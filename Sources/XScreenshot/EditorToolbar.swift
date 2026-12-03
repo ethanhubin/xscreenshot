@@ -122,6 +122,19 @@ final class EditorToolbar: NSView {
                height: palettePanel.isHidden ? toolPanel.frame.height : palettePanel.frame.maxY)
     }
 
+    func frame(near region: CGRect, within visibleBounds: CGRect) -> CGRect {
+        let size = preferredSize
+        let gap: CGFloat = 10
+        let available = visibleBounds.insetBy(dx: 4, dy: 4)
+        let x = max(available.minX, min(region.maxX - size.width, available.maxX - size.width))
+        let below = region.maxY + gap
+        let above = region.minY - gap - size.height
+        let fitsBelow = below + palettePanel.frame.maxY <= available.maxY
+        let fitsAbove = region.minY - gap - palettePanel.frame.maxY >= available.minY
+        let y = fitsBelow ? below : (fitsAbove ? above : min(below, available.maxY - size.height))
+        return CGRect(x: x, y: max(available.minY, y), width: size.width, height: size.height)
+    }
+
     func containsPanel(at point: CGPoint) -> Bool {
         if toolPanel.frame.contains(point) { return true }
         guard !palettePanel.isHidden else { return false }

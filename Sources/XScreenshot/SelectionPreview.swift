@@ -14,6 +14,7 @@ final class SelectionPreview: NSView, @preconcurrency CALayerDelegate {
     private let snapshot: DisplaySnapshot
     private let scene = CALayer()
     private let shades = (0..<4).map { _ in CALayer() }
+    private let imageClip: CALayer?
     private let annotationClip = CALayer()
     private let annotations = CALayer()
     private let markupOutline = CAShapeLayer()
@@ -32,23 +33,31 @@ final class SelectionPreview: NSView, @preconcurrency CALayerDelegate {
     private var renderedMarkupOffset = CGPoint.zero
     private var displayedPixelSize = CGSize.zero
 
-    init(snapshot: DisplaySnapshot) {
+    init(snapshot: DisplaySnapshot, showsSurroundings: Bool = true) {
         self.snapshot = snapshot
+        imageClip = showsSurroundings ? nil : CALayer()
         super.init(frame: CGRect(origin: .zero, size: snapshot.size))
         scene.frame = bounds
-        if let imageFrame = snapshot.imageFrame {
+        if let imageClip {
+            imageClip.masksToBounds = true
+            scene.addSublayer(imageClip)
+        } else if snapshot.imageFrame != nil {
             scene.backgroundColor = CGColor(gray: 0.22, alpha: 1)
+        }
+        if imageClip != nil || snapshot.imageFrame != nil {
             let imageLayer = CALayer()
-            imageLayer.frame = layerRect(for: imageFrame)
+            imageLayer.frame = layerRect(for: snapshot.imageBounds)
             imageLayer.contents = snapshot.image
-            scene.addSublayer(imageLayer)
+            (imageClip ?? scene).addSublayer(imageLayer)
         } else {
             scene.contents = snapshot.image
         }
-        scene.isOpaque = true
-        for shade in shades {
-            shade.backgroundColor = CGColor(gray: 0, alpha: 0.48)
-            scene.addSublayer(shade)
+        scene.isOpaque = showsSurroundings
+        if showsSurroundings {
+            for shade in shades {
+                shade.backgroundColor = CGColor(gray: 0, alpha: 0.48)
+                scene.addSublayer(shade)
+            }
         }
         annotationClip.masksToBounds = true
         annotations.delegate = self
@@ -131,17 +140,22 @@ final class SelectionPreview: NSView, @preconcurrency CALayerDelegate {
         renderedResolution = showResolution
 
         let hole = region.isEmpty ? .zero : layerRect(for: region)
-        let strips = [
-            CGRect(x: 0, y: 0, width: bounds.width, height: hole.minY),
-            CGRect(x: 0, y: hole.maxY, width: bounds.width, height: bounds.height - hole.maxY),
-            CGRect(x: 0, y: hole.minY, width: hole.minX, height: hole.height),
-            CGRect(x: hole.maxX, y: hole.minY, width: bounds.width - hole.maxX, height: hole.height)
-        ]
-
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        for (shade, strip) in zip(shades, strips) { shade.frame = strip }
+        if let imageClip {
+            imageClip.frame = hole
+            imageClip.bounds = hole
+            imageClip.isHidden = hole.isEmpty
+        } else {
+            let strips = [
+                CGRect(x: 0, y: 0, width: bounds.width, height: hole.minY),
+                CGRect(x: 0, y: hole.maxY, width: bounds.width, height: bounds.height - hole.maxY),
+                CGRect(x: 0, y: hole.minY, width: hole.minX, height: hole.height),
+                CGRect(x: hole.maxX, y: hole.minY, width: bounds.width - hole.maxX, height: hole.height)
+            ]
+            for (shade, strip) in zip(shades, strips) { shade.frame = strip }
+        }
         annotationClip.position = CGPoint(x: hole.midX, y: hole.midY)
         annotationClip.bounds = hole
         // Translate the existing raster during a drag. Commit the new coordinates when it ends.
