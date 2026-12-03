@@ -59,8 +59,9 @@ enum MarkupColor: CaseIterable {
 }
 
 struct Markup: Equatable {
-    enum Handle {
+    enum Handle: Equatable {
         case endpoint(Int)
+        case bend
         case corner(ResizeHandle)
     }
 
@@ -78,6 +79,7 @@ struct Markup: Equatable {
     var text = ""
     var fontSize = TextLayout.defaultFontSize
     var textBoxSize: CGSize?
+    var arrowBendPoint: CGPoint?
 
     @MainActor
     var drawingBounds: CGRect {
@@ -102,7 +104,11 @@ struct Markup: Equatable {
     var handles: [(handle: Handle, position: CGPoint)] {
         if tool == .line || tool == .arrow {
             guard let first = points.first, let last = points.indices.last, last > 0 else { return [] }
-            return [(.endpoint(0), first), (.endpoint(last), points[last])]
+            var handles: [(Handle, CGPoint)] = [(.endpoint(0), first), (.endpoint(last), points[last])]
+            if let midpoint = arrowMidpoint {
+                handles.append((.bend, arrowBendPoint ?? midpoint))
+            }
+            return handles
         }
         guard let rect = resizeBounds, rect.width > 0 || rect.height > 0 else { return [] }
         let handles = ResizeHandle.all.filter { handle in
@@ -131,6 +137,9 @@ struct Markup: Equatable {
     func offsetBy(dx: CGFloat, dy: CGFloat) -> Markup {
         var result = self
         result.points = points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+        if let bend = arrowBendPoint {
+            result.arrowBendPoint = CGPoint(x: bend.x + dx, y: bend.y + dy)
+        }
         return result
     }
 
@@ -157,6 +166,11 @@ struct Markup: Equatable {
             let target = bounds.clamping(CGPoint(x: point.x + end.x - start.x, y: point.y + end.y - start.y))
             let anchor = points[index == 0 ? points.count - 1 : 0]
             if hypot(target.x - anchor.x, target.y - anchor.y) >= 1 { result.points[index] = target }
+        case .bend:
+            guard let midpoint = arrowMidpoint else { return self }
+            let bend = arrowBendPoint ?? midpoint
+            let target = bounds.clamping(CGPoint(x: bend.x + end.x - start.x, y: bend.y + end.y - start.y))
+            result.arrowBendPoint = target == midpoint ? nil : target
         case let .corner(handle):
             guard let rect = resizeBounds else { return self }
             let resized = handle.resize(rect, from: start, to: end, within: bounds)
@@ -175,6 +189,11 @@ struct Markup: Equatable {
             }
         }
         return result
+    }
+
+    private var arrowMidpoint: CGPoint? {
+        guard tool == .arrow, points.count >= 2, let start = points.first, let end = points.last else { return nil }
+        return CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
     }
 
     private var resizeBounds: CGRect? {
@@ -205,9 +224,17 @@ struct Markup: Equatable {
             path.addEllipse(in: CGRect.spanning(start, end))
         case .line, .arrow:
             path.move(to: start)
-            path.addLine(to: end)
+            var tangentOrigin = start
+            if let midpoint = arrowMidpoint, let bend = arrowBendPoint, bend != midpoint {
+                // Double the offset so the curve passes through the handle at t = 0.5.
+                let control = CGPoint(x: 2 * bend.x - midpoint.x, y: 2 * bend.y - midpoint.y)
+                path.addQuadCurve(to: end, control: control)
+                if control != end { tangentOrigin = control }
+            } else {
+                path.addLine(to: end)
+            }
             if tool == .arrow {
-                let angle = atan2(end.y - start.y, end.x - start.x)
+                let angle = atan2(end.y - tangentOrigin.y, end.x - tangentOrigin.x)
                 let size = min(max(16, lineWidth * 3), hypot(end.x - start.x, end.y - start.y) * 0.5)
                 path.move(to: CGPoint(x: end.x - size * cos(angle - .pi / 6),
                                       y: end.y - size * sin(angle - .pi / 6)))

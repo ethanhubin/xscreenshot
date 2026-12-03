@@ -3,6 +3,11 @@ import QuartzCore
 
 @MainActor
 final class SelectionPreview: NSView, @preconcurrency CALayerDelegate {
+    enum Handle: Equatable {
+        case region(ResizeHandle)
+        case markup(Markup.Handle)
+    }
+
     var markupForDisplay: (() -> (committed: [Markup], draft: Markup?))?
 
     private static let resolutionFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
@@ -19,8 +24,11 @@ final class SelectionPreview: NSView, @preconcurrency CALayerDelegate {
     private let resolutionText = CATextLayer()
     private let handles = ResizeHandle.all.map { _ in CALayer() }
     private let markupHandles = (0..<4).map { _ in CALayer() }
+    private var markupHandleKinds: [Markup.Handle] = []
+    private var highlightedHandle: Handle?
     private var renderedRegion: CGRect?
     private var renderedHandles = false
+    private var renderedResolution = false
     private var renderedMarkupOffset = CGPoint.zero
     private var displayedPixelSize = CGSize.zero
 
@@ -28,7 +36,15 @@ final class SelectionPreview: NSView, @preconcurrency CALayerDelegate {
         self.snapshot = snapshot
         super.init(frame: CGRect(origin: .zero, size: snapshot.size))
         scene.frame = bounds
-        scene.contents = snapshot.image
+        if let imageFrame = snapshot.imageFrame {
+            scene.backgroundColor = CGColor(gray: 0.22, alpha: 1)
+            let imageLayer = CALayer()
+            imageLayer.frame = layerRect(for: imageFrame)
+            imageLayer.contents = snapshot.image
+            scene.addSublayer(imageLayer)
+        } else {
+            scene.contents = snapshot.image
+        }
         scene.isOpaque = true
         for shade in shades {
             shade.backgroundColor = CGColor(gray: 0, alpha: 0.48)
@@ -76,7 +92,6 @@ final class SelectionPreview: NSView, @preconcurrency CALayerDelegate {
             handle.backgroundColor = CGColor.white
             handle.borderColor = NSColor.controlAccentColor.cgColor
             handle.borderWidth = 2
-            handle.cornerRadius = 2.5
             scene.addSublayer(handle)
         }
         resolutionBadge.isHidden = true
@@ -107,12 +122,13 @@ final class SelectionPreview: NSView, @preconcurrency CALayerDelegate {
         resolutionBadge.isHidden ? .null : layerRect(for: resolutionBadge.frame)
     }
 
-    func updateRegion(_ region: CGRect, showHandles: Bool, markupOffset: CGPoint = .zero) {
+    func updateRegion(_ region: CGRect, showHandles: Bool, markupOffset: CGPoint = .zero, showResolution: Bool = true) {
         guard renderedRegion != region || renderedHandles != showHandles ||
-                renderedMarkupOffset != markupOffset else { return }
+                renderedMarkupOffset != markupOffset || renderedResolution != showResolution else { return }
         renderedRegion = region
         renderedHandles = showHandles
         renderedMarkupOffset = markupOffset
+        renderedResolution = showResolution
 
         let hole = region.isEmpty ? .zero : layerRect(for: region)
         let strips = [
@@ -143,7 +159,7 @@ final class SelectionPreview: NSView, @preconcurrency CALayerDelegate {
                 layer.position = CGPoint(x: point.x, y: bounds.height - point.y)
             }
         }
-        updateResolution(for: region)
+        updateResolution(for: showResolution ? region : .zero)
     }
 
     private func updateResolution(for region: CGRect) {
@@ -212,7 +228,7 @@ final class SelectionPreview: NSView, @preconcurrency CALayerDelegate {
         textBox.add(highlight, forKey: opacity)
     }
 
-    func updateMarkupSelection(_ path: CGPath?, handles: [CGPoint]) {
+    func updateMarkupSelection(_ path: CGPath?, handles: [(handle: Markup.Handle, position: CGPoint)]) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -226,8 +242,46 @@ final class SelectionPreview: NSView, @preconcurrency CALayerDelegate {
         markupOutline.path = outline
         for (index, layer) in markupHandles.enumerated() {
             layer.isHidden = index >= handles.count
-            if !layer.isHidden { layer.position = handles[index].applying(transform) }
+            guard !layer.isHidden else { continue }
+            let (handle, point) = handles[index]
+            layer.position = point.applying(transform)
+            if case .bend = handle {
+                layer.cornerRadius = layer.bounds.width / 2
+            } else {
+                layer.cornerRadius = 2.5
+            }
         }
+        let kinds = handles.map(\.handle)
+        if kinds != markupHandleKinds {
+            markupHandleKinds = kinds
+            updateHandleAppearance()
+        }
+    }
+
+    func highlightHandle(_ handle: Handle?) {
+        guard handle != highlightedHandle else { return }
+        highlightedHandle = handle
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        updateHandleAppearance()
+        CATransaction.commit()
+    }
+
+    private func updateHandleAppearance() {
+        let accent = NSColor.controlAccentColor.cgColor
+        for (layer, handle) in zip(handles, ResizeHandle.all) {
+            styleHandle(layer, highlighted: highlightedHandle == .region(handle), accent: accent,
+                        border: CGColor(gray: 0, alpha: 0.55))
+        }
+        for (layer, handle) in zip(markupHandles, markupHandleKinds) {
+            styleHandle(layer, highlighted: highlightedHandle == .markup(handle), accent: accent, border: accent)
+        }
+    }
+
+    private func styleHandle(_ layer: CALayer, highlighted: Bool, accent: CGColor, border: CGColor) {
+        layer.backgroundColor = highlighted ? accent : CGColor.white
+        layer.borderColor = highlighted ? CGColor.white : border
+        layer.transform = highlighted ? CATransform3DMakeScale(1.3, 1.3, 1) : CATransform3DIdentity
     }
 
     func draw(_ layer: CALayer, in context: CGContext) {

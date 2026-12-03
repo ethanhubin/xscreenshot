@@ -40,6 +40,7 @@ final class EditorToolbar: NSView {
     var onColor: ((MarkupColor) -> Void)?
     var onUndo: (() -> Void)?
     var onCancel: (() -> Void)?
+    var onPin: (() -> Void)?
     var onConfirm: (() -> Void)?
 
     private let toolPanel = NSView()
@@ -49,7 +50,7 @@ final class EditorToolbar: NSView {
     private var colorButtons: [MarkupColor: NSButton] = [:]
     private var undoButton: NSButton!
 
-    init() {
+    init(editingPinnedScreenshot: Bool = false) {
         super.init(frame: .zero)
         appearance = NSAppearance(named: .darkAqua)
 
@@ -61,6 +62,7 @@ final class EditorToolbar: NSView {
             if tool == .pen { button.image = Self.pencilImage }
             switch tool {
             case .select: button.toolTip = "选择标注或调整选区（双击编辑文字，Delete 删除标注）"
+            case .arrow: button.toolTip = "箭头（拖动端点或圆形锚点调整形状，滚动鼠标滚轮调整粗细）"
             case .text: button.toolTip = "文本（单击已有文字编辑，单击空白处输入，拖拽创建文本框）"
             default: button.toolTip = "\(tool.title)（滚动鼠标滚轮调整粗细）"
             }
@@ -72,7 +74,10 @@ final class EditorToolbar: NSView {
         undoButton = makeButton("arrow.uturn.backward", title: "撤销（⌘Z）", action: #selector(undo))
         tools.addArrangedSubview(undoButton)
         tools.addArrangedSubview(makeButton("xmark", title: "取消（Esc）", action: #selector(cancel)))
-        let confirmButton = makeButton("checkmark", title: "确认并复制（↩）", action: #selector(confirm))
+        let pinTitle = editingPinnedScreenshot ? "保存并钉住" : "钉住"
+        tools.addArrangedSubview(makeButton("pin", title: pinTitle, action: #selector(pin)))
+        let confirmTitle = editingPinnedScreenshot ? "保存并拷贝（↩）" : "确认并复制（↩）"
+        let confirmButton = makeButton("checkmark", title: confirmTitle, action: #selector(confirm))
         confirmButton.restingColor = .controlAccentColor
         confirmButton.contentTintColor = .white
         tools.addArrangedSubview(confirmButton)
@@ -225,6 +230,7 @@ final class EditorToolbar: NSView {
 
     @objc private func undo() { onUndo?() }
     @objc private func cancel() { onCancel?() }
+    @objc private func pin() { onPin?() }
     @objc private func confirm() { onConfirm?() }
 }
 

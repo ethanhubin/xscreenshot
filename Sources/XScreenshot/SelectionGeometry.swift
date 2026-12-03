@@ -17,7 +17,7 @@ extension CGRect {
     }
 }
 
-struct ResizeHandle {
+struct ResizeHandle: Equatable {
     let x: CGFloat
     let y: CGFloat
 

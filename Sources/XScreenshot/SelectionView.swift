@@ -4,11 +4,24 @@ import QuartzCore
 @MainActor
 final class SelectionView: NSView {
     var onRegionSelected: (() -> Void)?
+    var onWindowSelected: ((WindowSelection.Target) -> Bool)?
+    var onWindowHovered: ((CGRect?) -> Void)?
     var onCancel: (() -> Void)?
+    var onPin: ((CGRect, [Markup]) -> Void)?
     var onConfirm: ((CGRect, [Markup]) -> Void)?
-    var allowsEditing = true
+    var allowsEditing = true {
+        didSet {
+            if !allowsEditing {
+                hoveredWindow = nil
+                mirroredRegion = nil
+                preview.highlightHandle(nil)
+                presentRegion()
+            }
+        }
+    }
 
     private enum Drag {
+        case selectionStart(CGPoint)
         case select(CGPoint)
         case move(CGPoint, CGRect)
         case resize(CGPoint, CGRect, ResizeHandle)
@@ -35,7 +48,11 @@ final class SelectionView: NSView {
     }
 
     private let preview: SelectionPreview
-    private let toolbar = EditorToolbar()
+    private let toolbar: EditorToolbar
+    private let windows: [WindowSelection.Target]
+    private let imageBounds: CGRect
+    private var hoveredWindow: WindowSelection.Target?
+    private var mirroredRegion: CGRect?
     private var region = CGRect.zero
     private var isEditing = false
     private var tool = EditorTool.select
@@ -50,11 +67,18 @@ final class SelectionView: NSView {
     private var textInput: TextInput?
     private var dragDisplayLink: CADisplayLink?
 
-    init(snapshot: DisplaySnapshot) {
+    init(snapshot: DisplaySnapshot, selectedRegion: CGRect? = nil, markup initialMarkup: [Markup] = [],
+         editingPinnedScreenshot: Bool = false) {
+        toolbar = EditorToolbar(editingPinnedScreenshot: editingPinnedScreenshot)
         preview = SelectionPreview(snapshot: snapshot)
+        windows = snapshot.windows
+        imageBounds = snapshot.imageBounds
+        markup = initialMarkup
         super.init(frame: CGRect(origin: .zero, size: snapshot.size))
         addTrackingArea(NSTrackingArea(rect: .zero,
-                                       options: [.inVisibleRect, .activeInKeyWindow, .mouseMoved, .cursorUpdate],
+                                       options: [.inVisibleRect, .activeAlways, .mouseEnteredAndExited, .mouseMoved],
+                                       owner: self, userInfo: nil))
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .cursorUpdate],
                                        owner: self, userInfo: nil))
         preview.markupForDisplay = { [weak self] in
             guard let self else { return ([], nil) }
@@ -69,7 +93,17 @@ final class SelectionView: NSView {
         toolbar.onColor = { [weak self] in self?.chooseColor($0) }
         toolbar.onUndo = { [weak self] in self?.undo() }
         toolbar.onCancel = { [weak self] in self?.onCancel?() }
+        toolbar.onPin = { [weak self] in
+            guard let self else { return }
+            complete(using: onPin)
+        }
         toolbar.onConfirm = { [weak self] in self?.confirm() }
+        if let selectedRegion {
+            region = selectedRegion
+            isEditing = true
+            preview.updateMarkup()
+            refresh()
+        }
     }
 
     @available(*, unavailable)
@@ -94,10 +128,14 @@ final class SelectionView: NSView {
         let point = bounds.clamping(convert(event.locationInWindow, from: nil))
 
         if !isEditing {
-            drag = .select(point)
+            setHoveredWindow(window(at: point))
+            drag = .selectionStart(point)
         } else if tool == .select {
             beginSelectionDrag(at: point, clickCount: event.clickCount)
+        } else if tool == .arrow, let control = markupHandle(at: point) {
+            drag = .markup(index: control.index, start: point, original: markup[control.index], handle: control.handle)
         } else if region.contains(point) {
+            selectedMarkupIndex = nil
             if tool == .text {
                 drag = .text(point)
             } else {
@@ -105,9 +143,9 @@ final class SelectionView: NSView {
                 draft = Markup(tool: tool, color: color, points: [point, point], lineWidth: activeStrokeWidth)
             }
         }
-        refresh()
+        refresh(pointerAt: point)
         switch drag {
-        case .select, .move, .resize:
+        case .selectionStart, .select, .move, .resize:
             guard window != nil, dragDisplayLink == nil else { return }
             let link = displayLink(target: self, selector: #selector(displayFrame(_:)))
             dragDisplayLink = link
@@ -119,28 +157,37 @@ final class SelectionView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard let drag else { return }
-        updateDrag(at: convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        updateDrag(at: point)
         if case .draw = drag {
             preview.updateMarkup()
         } else if dragDisplayLink == nil {
             presentRegion()
         }
+        updateHandleFeedback(at: point)
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard let drag else { return }
         stopDragUpdates()
         let point = convert(event.locationInWindow, from: nil)
         updateDrag(at: point)
+        guard let drag else { return }
         let markupOffset = regionMoveOffset
         self.drag = nil
         switch drag {
-        case .select:
+        case .selectionStart, .select:
+            let target = hoveredWindow
+            setHoveredWindow(nil)
+            if let target {
+                if onWindowSelected?(target) == true { return }
+                region = target.region
+            }
             if region.width >= 2, region.height >= 2 {
                 isEditing = true
                 onRegionSelected?()
             } else {
                 region = .zero
+                setHoveredWindow(window(at: point))
             }
         case let .move(_, previous):
             if region != previous {
@@ -158,6 +205,7 @@ final class SelectionView: NSView {
             if let finalDraft, let first = finalDraft.points.first,
                finalDraft.points.contains(where: { hypot($0.x - first.x, $0.y - first.y) >= 1 }) {
                 addMarkup(finalDraft)
+                if finalDraft.tool == .arrow { selectedMarkupIndex = markup.indices.last }
             } else {
                 preview.updateMarkup()
             }
@@ -169,7 +217,7 @@ final class SelectionView: NSView {
                 beginText(TextAnnotationEditor(at: start, in: box, color: color))
             }
         }
-        refresh()
+        refresh(pointerAt: point)
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -226,11 +274,54 @@ final class SelectionView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        cursor(at: convert(event.locationInWindow, from: nil)).set()
+        updatePointer(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        updatePointer(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        updatePointer(at: nil)
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        cursor(at: convert(event.locationInWindow, from: nil)).set()
+        updateHandleFeedback(at: convert(event.locationInWindow, from: nil))
+    }
+
+    func updatePointer(at point: CGPoint?) {
+        guard allowsEditing else { return }
+        if !isEditing, drag == nil {
+            setHoveredWindow(point.flatMap { window(at: $0) })
+            presentRegion()
+        }
+        updateHandleFeedback(at: point)
+    }
+
+    private func updateHandleFeedback(at point: CGPoint?) {
+        guard allowsEditing, let point, bounds.contains(point) else {
+            preview.highlightHandle(nil)
+            return
+        }
+        let appearance = pointerAppearance(at: point)
+        preview.highlightHandle(appearance.handle)
+        appearance.cursor.set()
+    }
+
+    func mirrorWindow(_ frame: CGRect?) {
+        guard allowsEditing, !isEditing, drag == nil else { return }
+        mirroredRegion = frame.flatMap { frame in windows.first { $0.frame == frame }?.region }
+        presentRegion()
+    }
+
+    private func window(at point: CGPoint) -> WindowSelection.Target? {
+        windows.first { $0.region.contains(point) }
+    }
+
+    private func setHoveredWindow(_ target: WindowSelection.Target?) {
+        guard target != hoveredWindow else { return }
+        hoveredWindow = target
+        onWindowHovered?(target?.frame)
     }
 
     func stopDragUpdates() {
@@ -248,7 +339,9 @@ final class SelectionView: NSView {
     }
 
     private func presentRegion() {
-        preview.updateRegion(region, showHandles: isEditing && tool == .select, markupOffset: regionMoveOffset)
+        let selected = hoveredWindow?.region ?? mirroredRegion ?? region
+        preview.updateRegion(selected, showHandles: isEditing && tool == .select,
+                             markupOffset: regionMoveOffset, showResolution: hoveredWindow != nil || mirroredRegion == nil)
     }
 
     private func presentMarkupSelection() {
@@ -257,8 +350,7 @@ final class SelectionView: NSView {
             return
         }
         let annotation = markup[index]
-        let positions = visibleHandles(for: annotation).map(\.position)
-        preview.updateMarkupSelection(annotation.selectionPath, handles: positions)
+        preview.updateMarkupSelection(annotation.selectionPath, handles: visibleHandles(for: annotation))
     }
 
     private func chooseTool(_ tool: EditorTool) {
@@ -274,7 +366,7 @@ final class SelectionView: NSView {
             textInput.editor.markupColor = color
             if textInput.markupIndex == nil { self.color = color }
             window?.makeFirstResponder(textInput.editor)
-        } else if let index = selectedMarkupIndex {
+        } else if tool == .select, let index = selectedMarkupIndex {
             var annotation = markup[index]
             annotation.color = color
             changeMarkup(at: index, to: annotation)
@@ -289,12 +381,18 @@ final class SelectionView: NSView {
 
     private func updateDrag(at point: CGPoint) {
         switch drag {
+        case let .selectionStart(start):
+            guard abs(point.x - start.x) >= 2 || abs(point.y - start.y) >= 2 else { return }
+            setHoveredWindow(nil)
+            mirroredRegion = nil
+            drag = .select(start)
+            region = CGRect.spanning(start, bounds.clamping(point))
         case let .select(start):
             region = CGRect.spanning(start, bounds.clamping(point))
         case let .move(start, previous):
-            region = previous.moved(from: start, to: point, within: bounds)
+            region = previous.moved(from: start, to: point, within: imageBounds)
         case let .resize(start, previous, handle):
-            region = handle.resize(previous, from: start, to: point, within: bounds)
+            region = handle.resize(previous, from: start, to: point, within: imageBounds)
         case let .markup(index, start, original, handle):
             let updated: Markup
             if let handle {
@@ -386,11 +484,11 @@ final class SelectionView: NSView {
             preview.updateMarkup()
         case let .changedMarkup(index, previous):
             markup[index] = previous
-            selectedMarkupIndex = tool == .select ? index : nil
+            selectedMarkupIndex = tool == .select || (tool == .arrow && previous.tool == .arrow) ? index : nil
             preview.updateMarkup()
         case let .removedMarkup(index, previous):
             markup.insert(previous, at: index)
-            selectedMarkupIndex = tool == .select ? index : nil
+            selectedMarkupIndex = tool == .select || (tool == .arrow && previous.tool == .arrow) ? index : nil
             preview.updateMarkup()
         }
         window?.makeFirstResponder(self)
@@ -398,9 +496,13 @@ final class SelectionView: NSView {
     }
 
     private func confirm() {
-        guard isEditing, drag == nil else { return }
+        complete(using: onConfirm)
+    }
+
+    private func complete(using action: ((CGRect, [Markup]) -> Void)?) {
+        guard isEditing, drag == nil, let action else { return }
         finishText()
-        onConfirm?(region, markup)
+        action(region, markup)
     }
 
     private func selectionTarget(at point: CGPoint) -> SelectionTarget? {
@@ -449,23 +551,32 @@ final class SelectionView: NSView {
     }
 
     func cursor(at point: CGPoint) -> NSCursor {
-        if case let .resize(_, _, handle) = drag { return handle.cursor }
-        if case let .markup(_, _, _, handle) = drag { return handle?.cursor ?? .closedHand }
-        if case .move = drag { return .openHand }
-        if case .text = drag { return .crosshair }
-        if !toolbar.isHidden, toolbar.containsPanel(at: toolbar.convert(point, from: self)) { return .arrow }
-        if let input = textInput?.editor, input.frame.contains(point) { return .iBeam }
-        guard isEditing else { return .crosshair }
+        pointerAppearance(at: point).cursor
+    }
+
+    private func pointerAppearance(at point: CGPoint) -> (cursor: NSCursor, handle: SelectionPreview.Handle?) {
+        if case let .resize(_, _, handle) = drag { return (handle.cursor, .region(handle)) }
+        if case let .markup(_, _, _, handle) = drag {
+            return (handle?.dragCursor ?? .closedHand, handle.map { .markup($0) })
+        }
+        if case .move = drag { return (.openHand, nil) }
+        if case .text = drag { return (.crosshair, nil) }
+        if !toolbar.isHidden, toolbar.containsPanel(at: toolbar.convert(point, from: self)) { return (.arrow, nil) }
+        if let input = textInput?.editor, input.frame.contains(point) { return (.iBeam, nil) }
+        guard isEditing else { return (hoveredWindow?.region.contains(point) == true ? .pointingHand : .crosshair, nil) }
+        if tool == .arrow, let control = markupHandle(at: point) {
+            return (control.handle.cursor, .markup(control.handle))
+        }
         switch tool {
         case .select:
             switch selectionTarget(at: point) {
-            case let .markup(_, handle): return handle?.cursor ?? .arrow
-            case let .region(handle): return handle?.cursor ?? .openHand
-            case nil: return .crosshair
+            case let .markup(_, handle): return (handle?.cursor ?? .arrow, handle.map { .markup($0) })
+            case let .region(handle): return (handle?.cursor ?? .openHand, handle.map { .region($0) })
+            case nil: return (.crosshair, nil)
             }
-        case .text where region.contains(point): return .iBeam
-        case _ where tool.drawsStroke && region.contains(point): return activeStrokeCursor
-        default: return .crosshair
+        case .text where region.contains(point): return (.iBeam, nil)
+        case _ where tool.drawsStroke && region.contains(point): return (activeStrokeCursor, nil)
+        default: return (.crosshair, nil)
         }
     }
 
@@ -473,12 +584,13 @@ final class SelectionView: NSView {
         CGRect(x: point.x - size / 2, y: point.y - size / 2, width: size, height: size)
     }
 
-    private func refresh() {
+    private func refresh(pointerAt point: CGPoint? = nil) {
         presentRegion()
         presentMarkupSelection()
         toolbar.isHidden = !isEditing || drag != nil
         if !toolbar.isHidden {
-            let currentColor = textInput?.editor.markupColor ?? selectedMarkupIndex.map { markup[$0].color } ?? color
+            let selectedColor = tool == .select ? selectedMarkupIndex.map { markup[$0].color } : nil
+            let currentColor = textInput?.editor.markupColor ?? selectedColor ?? color
             toolbar.update(tool: tool, color: currentColor, canUndo: !history.isEmpty,
                            showsPalette: tool != .select || selectedMarkupIndex != nil)
             let size = toolbar.preferredSize
@@ -497,9 +609,12 @@ final class SelectionView: NSView {
             }
             toolbar.frame = frame
         }
-        if let window, window.isKeyWindow {
-            let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-            if bounds.contains(point) { cursor(at: point).set() }
+        if let point {
+            updateHandleFeedback(at: point)
+        } else if let window, window.isKeyWindow {
+            updateHandleFeedback(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
+        } else {
+            preview.highlightHandle(nil)
         }
     }
 
@@ -595,7 +710,15 @@ private extension Markup.Handle {
     @MainActor
     var cursor: NSCursor {
         switch self {
-        case .endpoint: .crosshair
+        case .endpoint, .bend: .openHand
+        case let .corner(handle): handle.cursor
+        }
+    }
+
+    @MainActor
+    var dragCursor: NSCursor {
+        switch self {
+        case .endpoint, .bend: .closedHand
         case let .corner(handle): handle.cursor
         }
     }

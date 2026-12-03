@@ -82,6 +82,171 @@ func shortcutSurvivesSavingAndFallsBackWhenMissing() throws {
 }
 
 @Test
+func windowRegionsKeepFrontToBackOrderInDisplayCoordinates() {
+    let display = CGRect(x: -400, y: 120, width: 400, height: 300)
+    let front = CGRect(x: -310, y: 170, width: 240, height: 100)
+    let back = CGRect(x: -450, y: 100, width: 600, height: 250)
+    let normal = CGWindowLevelForKey(.normalWindow)
+    let floating = CGWindowLevelForKey(.floatingWindow)
+
+    func window(_ frame: CGRect, layer: Int32, owner: pid_t = 10, alpha: Double = 1) -> [String: Any] {
+        [kCGWindowBounds as String: ["X": frame.minX, "Y": frame.minY, "Width": frame.width, "Height": frame.height],
+         kCGWindowOwnerPID as String: owner, kCGWindowLayer as String: layer, kCGWindowAlpha as String: alpha]
+    }
+
+    let windows = [window(front, layer: normal, owner: 99), window(display, layer: floating),
+                   window(front, layer: normal, alpha: 0), window(front, layer: CGWindowLevelForKey(.dockWindow)),
+                   window(front, layer: floating), window(back, layer: normal),
+                   window(CGRect(x: 10, y: 20, width: 40, height: 40), layer: normal)]
+    #expect(WindowSelection.targets(from: windows, on: display, excluding: 99) == [
+        .init(frame: front, region: CGRect(x: 90, y: 50, width: 240, height: 100)),
+        .init(frame: back, region: CGRect(x: 0, y: 0, width: 400, height: 230))
+    ])
+}
+
+@Test
+@MainActor
+func hoveringAndClickingSelectTheFrontWindowForEditing() throws {
+    let front = CGRect(x: 90, y: 60, width: 140, height: 120)
+    let back = CGRect(x: 40, y: 40, width: 260, height: 165)
+    let (view, toolbar, preview) = try makeWindowSelectionView(windows: [front, back].map { .init(frame: $0, region: $0) })
+    let overlap = CGPoint(x: 120, y: 100)
+    view.updatePointer(at: overlap)
+    #expect(view.cursor(at: overlap) === NSCursor.pointingHand)
+    #expect(resolutionText(in: preview) == "140 × 120")
+    let hover = try renderPreview(of: view)
+    #expect(try #require(hover.colorAt(x: 120, y: 100)).redComponent > 0.95)
+    #expect((0.48...0.57).contains(try #require(hover.colorAt(x: 55, y: 100)).redComponent))
+    #expect(toolbar.isHidden)
+
+    view.updatePointer(at: CGPoint(x: 55, y: 100))
+    #expect(resolutionText(in: preview) == "260 × 165")
+    view.updatePointer(at: nil)
+    #expect(preview.resolutionFrame.isNull)
+
+    var selected = 0
+    var confirmed: CGRect?
+    view.onRegionSelected = { selected += 1 }
+    view.onConfirm = { region, _ in confirmed = region }
+    try clickOrDrag(in: view, from: overlap, to: overlap)
+    #expect(selected == 1)
+    #expect(!toolbar.isHidden)
+    #expect(confirmed == nil)
+    toolbar.onConfirm?()
+    #expect(confirmed == front)
+}
+
+@Test
+@MainActor
+func draggingFromAHighlightedWindowSelectsACustomRegion() throws {
+    let window = CGRect(x: 90, y: 60, width: 140, height: 120)
+    let (view, toolbar, preview) = try makeWindowSelectionView(windows: [.init(frame: window, region: window)])
+    let start = CGPoint(x: 120, y: 100)
+    view.updatePointer(at: start)
+    #expect(resolutionText(in: preview) == "140 × 120")
+
+    let blank = CGPoint(x: 60, y: 100)
+    try clickOrDrag(in: view, from: blank, to: blank)
+    #expect(toolbar.isHidden)
+    #expect(preview.resolutionFrame.isNull)
+    try clickOrDrag(in: view, from: start, to: CGPoint(x: 160, y: 100))
+    #expect(toolbar.isHidden)
+    #expect(resolutionText(in: preview) == "140 × 120")
+
+    var confirmed: CGRect?
+    view.onConfirm = { region, _ in confirmed = region }
+    try clickOrDrag(in: view, from: start, to: CGPoint(x: 280, y: 210))
+    #expect(!toolbar.isHidden)
+    #expect(resolutionText(in: preview) == "160 × 110")
+    toolbar.onConfirm?()
+    #expect(confirmed == CGRect(x: 120, y: 100, width: 160, height: 110))
+}
+
+@Test
+@MainActor
+func clickingAMirroredWindowPassesItsWholeFrameToTheEditor() throws {
+    let frame = CGRect(x: -100, y: 60, width: 300, height: 120)
+    let local = CGRect(x: 0, y: 60, width: 200, height: 120)
+    let (receiver, toolbar, preview) = try makeWindowSelectionView(windows: [.init(frame: frame, region: local)])
+    receiver.mirrorWindow(frame)
+    let highlight = try renderPreview(of: receiver)
+    #expect(try #require(highlight.colorAt(x: 100, y: 100)).redComponent > 0.95)
+    #expect((0.48...0.57).contains(try #require(highlight.colorAt(x: 230, y: 100)).redComponent))
+    #expect(preview.resolutionFrame.isNull)
+
+    var selected: WindowSelection.Target?
+    receiver.onWindowSelected = {
+        selected = $0
+        return true
+    }
+    let point = CGPoint(x: 100, y: 100)
+    try clickOrDrag(in: receiver, from: point, to: point)
+    #expect(selected == .init(frame: frame, region: local))
+    #expect(toolbar.isHidden)
+}
+
+@Test
+@MainActor
+func spanningWindowStitchesMixedScaleDisplaysAndExportsAnnotationsAcrossTheSeam() throws {
+    func display(_ frame: CGRect, scale: Int, top: CGColor, bottom: CGColor) throws -> ScreenCapture.CapturedDisplay {
+        let width = Int(frame.width) * scale
+        let height = Int(frame.height) * scale
+        let context = try #require(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(bottom)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(top)
+        context.fill(CGRect(x: 0, y: height / 2, width: width, height: height / 2))
+        let snapshot = DisplaySnapshot(image: try #require(context.makeImage()), size: frame.size)
+        return ScreenCapture.CapturedDisplay(frame: frame, snapshot: snapshot)
+    }
+
+    let blue = CGColor(red: 0, green: 0, blue: 1, alpha: 1)
+    let red = CGColor(red: 1, green: 0, blue: 0, alpha: 1)
+    let left = try display(CGRect(x: -200, y: 40, width: 200, height: 160), scale: 2, top: red, bottom: blue)
+    let right = try display(CGRect(x: 0, y: 0, width: 400, height: 200), scale: 1, top: .black, bottom: .black)
+    let frame = CGRect(x: -120, y: 20, width: 320, height: 150)
+    let stitched = try #require(try ScreenCapture.stitchedWindow(frame, from: [left, right], on: right))
+    let region = stitched.imageBounds
+    #expect(region.width < frame.width)
+    #expect(stitched.image.width == 640)
+    #expect(stitched.image.height == 300)
+    #expect(try ScreenCapture.stitchedWindow(right.frame, from: [left, right], on: right) == nil)
+    let original = NSBitmapImageRep(cgImage: stitched.image)
+    #expect(try #require(original.colorAt(x: 20, y: 20)).alphaComponent < 0.01)
+    #expect(try #require(original.colorAt(x: 239, y: 60)).redComponent > 0.95)
+    #expect(try #require(original.colorAt(x: 20, y: 260)).blueComponent > 0.95)
+    #expect(try #require(original.colorAt(x: 240, y: 60)).redComponent < 0.05)
+    #expect(try #require(original.colorAt(x: 240, y: 60)).alphaComponent > 0.99)
+
+    let editor = SelectionView(snapshot: stitched, selectedRegion: region)
+    let toolbar = try #require(editor.subviews.compactMap { $0 as? EditorToolbar }.first)
+    #expect(!toolbar.isHidden)
+    let preview = try #require(editor.subviews.compactMap { $0 as? SelectionPreview }.first)
+    #expect(resolutionText(in: preview) == "640 × 300")
+    toolbar.onTool?(.line)
+    toolbar.onColor?(.white)
+    let y = region.midY
+    try clickOrDrag(in: editor, from: CGPoint(x: region.minX + region.width / 8, y: y),
+                    to: CGPoint(x: region.maxX - region.width / 8, y: y))
+    let rendered = try renderPreview(of: editor)
+    #expect(try #require(rendered.colorAt(x: Int(region.midX), y: Int(y))).greenComponent > 0.9)
+    let aboveLine = Int(region.minY + region.height / 4)
+    #expect(try #require(rendered.colorAt(x: Int(region.minX + region.width / 4), y: aboveLine)).redComponent > 0.9)
+
+    var exported: CGImage?
+    editor.onConfirm = { selected, markup in exported = try? stitched.export(region: selected, markup: markup) }
+    toolbar.onConfirm?()
+    let result = NSBitmapImageRep(cgImage: try #require(exported))
+    #expect(result.pixelsWide == 640)
+    #expect(result.pixelsHigh == 300)
+    for x in [100, 239, 240, 500] {
+        #expect(try #require(result.colorAt(x: x, y: 150)).greenComponent > 0.95)
+    }
+}
+
+@Test
 @MainActor
 func selectionShowsTheEditorBeforeItCanConfirm() throws {
     let context = try #require(CGContext(data: nil, width: 640, height: 460, bitsPerComponent: 8, bytesPerRow: 0,
@@ -154,11 +319,11 @@ func selectionShowsTheEditorBeforeItCanConfirm() throws {
     let tools = try #require(toolsPanel.subviews.first as? NSStackView)
     let palette = try #require(palettePanel.subviews.first as? NSStackView)
     let toolButtons = tools.arrangedSubviews.compactMap { $0 as? NSButton }
-    #expect(toolButtons.count == EditorTool.allCases.count + 3)
+    #expect(toolButtons.count == EditorTool.allCases.count + 4)
     let penButton = try #require(toolButtons.first { $0.toolTip?.hasPrefix(EditorTool.pen.title) == true })
     let pencil = try #require(penButton.image)
     #expect(pencil.isTemplate && pencil.size == CGSize(width: 18, height: 18))
-    #expect(toolbar.bounds.width == 350)
+    #expect(toolbar.bounds.width == 384)
     #expect(toolbar.bounds.height == toolsPanel.frame.height)
     #expect(palettePanel.isHidden)
     let lineButton = try #require(toolButtons.first { $0.toolTip?.hasPrefix(EditorTool.line.title) == true })
@@ -268,6 +433,107 @@ func selectionShowsTheEditorBeforeItCanConfirm() throws {
 
 @Test
 @MainActor
+func pinButtonCompletesTheSelectedRegionWithEditableAnnotations() throws {
+    let context = try #require(CGContext(data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
+                                        space: CGColorSpaceCreateDeviceRGB(),
+                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    let snapshot = DisplaySnapshot(image: try #require(context.makeImage()), size: CGSize(width: 400, height: 300))
+    let region = CGRect(x: 20, y: 40, width: 120, height: 60)
+    let annotation = Markup(tool: .line, color: .red, points: [CGPoint(x: 30, y: 70), CGPoint(x: 100, y: 70)])
+
+    func pinButton(in view: SelectionView, title: String) throws -> NSButton {
+        let toolbar = try #require(view.subviews.compactMap { $0 as? EditorToolbar }.first)
+        let tools = try #require(toolbar.subviews.first?.subviews.first as? NSStackView)
+        let button = try #require(tools.arrangedSubviews.compactMap { $0 as? NSButton }.first { $0.toolTip == title })
+        #expect(button.image?.isTemplate == true)
+        return button
+    }
+
+    let view = SelectionView(snapshot: snapshot, selectedRegion: region, markup: [annotation])
+    view.onConfirm = { _, _ in Issue.record("钉住按钮触发了拷贝操作") }
+    var pinnedRegion: CGRect?
+    var pinnedMarkup: [Markup] = []
+    view.onPin = {
+        pinnedRegion = $0
+        pinnedMarkup = $1
+    }
+    try pinButton(in: view, title: "钉住").performClick(nil)
+    #expect(pinnedRegion == region)
+    #expect(pinnedMarkup == [annotation])
+
+    let savedRegion = try #require(pinnedRegion)
+    let editor = SelectionView(snapshot: snapshot, selectedRegion: savedRegion,
+                               markup: pinnedMarkup, editingPinnedScreenshot: true)
+    let point = CGPoint(x: 50, y: 70)
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        let event = try #require(NSEvent.mouseEvent(with: type, location: editor.convert(point, to: nil),
+                                                  modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                                                  eventNumber: 0, clickCount: 1, pressure: 1))
+        if type == .leftMouseDown { editor.mouseDown(with: event) } else { editor.mouseUp(with: event) }
+    }
+    let delete = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                             windowNumber: 0, context: nil, characters: "\u{7F}",
+                                             charactersIgnoringModifiers: "\u{7F}", isARepeat: false, keyCode: 51))
+    editor.keyDown(with: delete)
+    editor.onPin = {
+        pinnedRegion = $0
+        pinnedMarkup = $1
+    }
+    try pinButton(in: editor, title: "保存并钉住").performClick(nil)
+    #expect(pinnedRegion == region)
+    #expect(pinnedMarkup.isEmpty)
+}
+
+@Test
+@MainActor
+func pinnedScreenshotMenuUsesCurrentImageAndEditsKeepTheDraggedPosition() throws {
+    _ = NSApplication.shared
+    let context = try #require(CGContext(data: nil, width: 400, height: 400, bitsPerComponent: 8, bytesPerRow: 0,
+                                        space: CGColorSpaceCreateDeviceRGB(),
+                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    let snapshot = DisplaySnapshot(image: try #require(context.makeImage()), size: CGSize(width: 200, height: 200))
+    let region = CGRect(x: 20, y: 40, width: 90, height: 60)
+    let screenshot = SelectedScreenshot(snapshot: snapshot, region: region, markup: [], displayID: 0,
+                                        screenRect: CGRect(x: 60, y: 80, width: 90, height: 60))
+    let pin = PinnedScreenshot(screenshot: screenshot, image: try screenshot.export())
+    #expect(pin.frame == screenshot.screenRect)
+    #expect(pin.level == .floating)
+    #expect(!pin.hidesOnDeactivate)
+    let imageView = try #require(pin.contentView as? NSImageView)
+    let menu = try #require(imageView.menu)
+    #expect(menu.items.map(\.title) == ["编辑", "拷贝", "关闭"])
+
+    var editing = false
+    var copiedImage: CGImage?
+    var closed = false
+    pin.onEdit = { editing = true }
+    pin.onCopy = { copiedImage = $0 }
+    pin.onClose = { closed = true }
+    func choose(_ title: String) throws {
+        let item = try #require(menu.item(withTitle: title))
+        let action = try #require(item.action)
+        #expect(NSApp.sendAction(action, to: item.target, from: item))
+    }
+    try choose("编辑")
+    #expect(editing)
+    try choose("拷贝")
+    #expect(copiedImage?.width == 180)
+    #expect(copiedImage?.height == 120)
+
+    pin.setFrameOrigin(CGPoint(x: 150, y: 160))
+    let edited = SelectedScreenshot(snapshot: snapshot, region: CGRect(x: 20, y: 40, width: 80, height: 50),
+                                    markup: [], displayID: 0, screenRect: CGRect(x: 60, y: 80, width: 96, height: 60))
+    pin.update(screenshot: edited, image: try edited.export())
+    #expect(pin.frame == CGRect(x: 150, y: 160, width: 96, height: 60))
+    try choose("拷贝")
+    #expect(copiedImage?.width == 160)
+    #expect(copiedImage?.height == 100)
+    try choose("关闭")
+    #expect(closed)
+}
+
+@Test
+@MainActor
 func editingOverlappingShapesTargetsTheTopmostStrokeAndKeepsUndoOrder() throws {
     let (view, toolbar, snapshot) = try makeAnnotationCapture(tool: .rectangle)
     let start = CGPoint(x: 48, y: 60)
@@ -290,7 +556,7 @@ func editingOverlappingShapesTargetsTheTopmostStrokeAndKeepsUndoOrder() throws {
     #expect(original.map(\.tool) == [.rectangle, .arrow])
 
     toolbar.onTool?(.select)
-    try clickOrDrag(in: view, from: CGPoint(x: 90, y: 60), to: CGPoint(x: 115, y: 95))
+    try clickOrDrag(in: view, from: CGPoint(x: 70, y: 60), to: CGPoint(x: 95, y: 95))
     toolbar.onColor?(.green)
     let movedEnd = CGPoint(x: 155, y: 95)
     let resizedEnd = CGPoint(x: 190, y: 130)
@@ -359,6 +625,119 @@ func editingOverlappingShapesTargetsTheTopmostStrokeAndKeepsUndoOrder() throws {
     toolbar.onConfirm?()
     #expect(region == originalRegion)
     #expect(annotations == original)
+}
+
+@Test
+@MainActor
+func hoveringHighlightsOnlyTheHandleUnderThePointer() throws {
+    let (view, toolbar, _) = try makeAnnotationCapture(tool: .arrow)
+    let start = CGPoint(x: 60, y: 100)
+    let end = CGPoint(x: 200, y: 100)
+    let midpoint = CGPoint(x: 130, y: 100)
+    try clickOrDrag(in: view, from: start, to: end)
+
+    func handleBrightness(_ point: CGPoint) throws -> CGFloat {
+        let preview = try renderPreview(of: view)
+        let pixel = try #require(preview.colorAt(x: Int(point.x), y: Int(point.y)))
+        return min(pixel.redComponent, pixel.greenComponent, pixel.blueComponent)
+    }
+
+    view.updatePointer(at: midpoint)
+    #expect(view.cursor(at: midpoint) === NSCursor.openHand)
+    #expect(try handleBrightness(midpoint) < 0.95)
+    #expect(try handleBrightness(start) > 0.95)
+    view.updatePointer(at: start)
+    #expect(try handleBrightness(start) < 0.95)
+    #expect(try handleBrightness(midpoint) > 0.95)
+
+    let mouseDown = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: view.convert(start, to: nil),
+                                                  modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                                                  eventNumber: 0, clickCount: 1, pressure: 1))
+    let mouseUp = try #require(NSEvent.mouseEvent(with: .leftMouseUp, location: view.convert(start, to: nil),
+                                                modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                                                eventNumber: 0, clickCount: 1, pressure: 0))
+    view.mouseDown(with: mouseDown)
+    #expect(view.cursor(at: start) === NSCursor.closedHand)
+    view.mouseUp(with: mouseUp)
+    #expect(view.cursor(at: start) === NSCursor.openHand)
+    view.updatePointer(at: nil)
+    #expect(try handleBrightness(start) > 0.95)
+
+    toolbar.onTool?(.select)
+    let regionHandle = CGPoint(x: 190, y: 34)
+    view.updatePointer(at: regionHandle)
+    #expect(view.cursor(at: regionHandle) !== NSCursor.openHand)
+    #expect(try handleBrightness(regionHandle) < 0.95)
+    view.updatePointer(at: CGPoint(x: 290, y: 160))
+    #expect(try handleBrightness(regionHandle) > 0.95)
+}
+
+@Test
+@MainActor
+func arrowHandlesEditBothEndpointsAndTheCurveImmediatelyAfterDrawing() throws {
+    let (view, toolbar, snapshot) = try makeAnnotationCapture(tool: .arrow)
+    let start = CGPoint(x: 60, y: 85)
+    let end = CGPoint(x: 240, y: 85)
+    let midpoint = CGPoint(x: 150, y: 85)
+    let bend = CGPoint(x: 150, y: 145)
+    var region = CGRect.zero
+    var annotations: [Markup] = []
+    view.onConfirm = { confirmedRegion, markup in
+        region = confirmedRegion
+        annotations = markup
+    }
+
+    try clickOrDrag(in: view, from: start, to: end)
+    for point in [start, midpoint, end] {
+        #expect(view.cursor(at: point) === NSCursor.openHand)
+    }
+    try clickOrDrag(in: view, from: midpoint, to: bend)
+    toolbar.onConfirm?()
+    let curved = try #require(annotations.first)
+    #expect(annotations.count == 1)
+    #expect(curved.points == [start, end])
+    #expect(curved.arrowBendPoint == bend)
+    #expect(curved.hitTest(bend) == .content)
+    #expect(curved.hitTest(midpoint) == nil)
+    #expect(view.cursor(at: bend) === NSCursor.openHand)
+    let preview = try renderPreview(of: view)
+    #expect(try #require(preview.colorAt(x: 105, y: 130)).greenComponent < 0.7)
+    #expect(try #require(preview.colorAt(x: 150, y: 85)).greenComponent > 0.95)
+
+    let exported = NSBitmapImageRep(cgImage: try snapshot.export(region: region, markup: annotations))
+    let cropX = Int(region.minX)
+    let cropY = Int(region.minY)
+    #expect(try #require(exported.colorAt(x: 150 - cropX, y: 145 - cropY)).greenComponent < 0.4)
+    #expect(try #require(exported.colorAt(x: 239 - cropX, y: 97 - cropY)).greenComponent < 0.4)
+    #expect(try #require(exported.colorAt(x: 150 - cropX, y: 148 - cropY)).greenComponent > 0.95)
+
+    let newStart = CGPoint(x: 80, y: 70)
+    let newEnd = CGPoint(x: 260, y: 100)
+    try clickOrDrag(in: view, from: start, to: newStart)
+    try clickOrDrag(in: view, from: end, to: newEnd)
+    toolbar.onConfirm?()
+    #expect(annotations.first?.points == [newStart, newEnd])
+    #expect(annotations.first?.arrowBendPoint == bend)
+    #expect(annotations.first?.hitTest(bend) == .content)
+
+    toolbar.onUndo?()
+    toolbar.onConfirm?()
+    #expect(annotations.first?.points == [newStart, end])
+    toolbar.onUndo?()
+    toolbar.onConfirm?()
+    #expect(annotations == [curved])
+    toolbar.onUndo?()
+    toolbar.onConfirm?()
+    #expect(annotations.first?.arrowBendPoint == nil)
+    #expect(view.cursor(at: midpoint) === NSCursor.openHand)
+
+    try clickOrDrag(in: view, from: midpoint, to: bend)
+    toolbar.onTool?(.select)
+    let grab = CGPoint(x: 105, y: 130)
+    try clickOrDrag(in: view, from: grab, to: CGPoint(x: 115, y: 140))
+    toolbar.onConfirm?()
+    #expect(annotations == [curved.offsetBy(dx: 10, dy: 10)])
+    #expect(annotations.first?.arrowBendPoint == CGPoint(x: 160, y: 155))
 }
 
 @Test
@@ -501,6 +880,21 @@ private func resolutionText(in preview: SelectionPreview) -> String? {
     let children = preview.layer?.sublayers?.flatMap { $0.sublayers ?? [] } ?? []
     let layer = children.compactMap { $0 as? CATextLayer }.first
     return (layer?.string as? NSAttributedString)?.string
+}
+
+@MainActor
+private func makeWindowSelectionView(windows: [WindowSelection.Target]) throws -> (SelectionView, EditorToolbar, SelectionPreview) {
+    let context = try #require(CGContext(data: nil, width: 380, height: 310, bitsPerComponent: 8, bytesPerRow: 0,
+                                        space: CGColorSpaceCreateDeviceRGB(),
+                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    context.setFillColor(CGColor.white)
+    context.fill(CGRect(x: 0, y: 0, width: 380, height: 310))
+    let snapshot = DisplaySnapshot(image: try #require(context.makeImage()), size: CGSize(width: 380, height: 310),
+                                   windows: windows)
+    let view = SelectionView(snapshot: snapshot)
+    let toolbar = try #require(view.subviews.compactMap { $0 as? EditorToolbar }.first)
+    let preview = try #require(view.subviews.compactMap { $0 as? SelectionPreview }.first)
+    return (view, toolbar, preview)
 }
 
 @MainActor

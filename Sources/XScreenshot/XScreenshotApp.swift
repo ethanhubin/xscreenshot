@@ -18,6 +18,7 @@ struct XScreenshotApp {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let hotKey = GlobalHotKey()
     private let selection = AreaSelection()
+    private var pinnedScreenshots: [PinnedScreenshot] = []
     private let launchService = SMAppService.mainApp
     private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let captureItem = NSMenuItem(title: "区域截图", action: #selector(beginSelection), keyEquivalent: "")
@@ -208,8 +209,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         switch result {
         case .success(let snapshots):
-            selection.begin(snapshots: snapshots) { [weak self] snapshot, rect, markup in
-                self?.copy(snapshot: snapshot, rect: rect, markup: markup)
+            selection.begin(snapshots: snapshots, onFailure: { [weak self] error in
+                self?.showAlert(title: "截图失败", message: error.localizedDescription)
+            }) { [weak self] screenshot, action in
+                self?.completeCapture(screenshot, action: action)
             }
         case .failure(let error):
             if CGPreflightScreenCaptureAccess() {
@@ -220,9 +223,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func copy(snapshot: DisplaySnapshot, rect: CGRect, markup: [Markup]) {
+    private func completeCapture(_ screenshot: SelectedScreenshot, action: AreaSelection.Action,
+                                 updating pin: PinnedScreenshot? = nil) {
         do {
-            let image = try snapshot.export(region: rect, markup: markup)
+            let image = try screenshot.export()
+            if let pin {
+                pin.update(screenshot: screenshot, image: image)
+                pin.orderFrontRegardless()
+            }
+            switch action {
+            case .copy: copy(image)
+            case .pin:
+                if pin == nil { showPinnedScreenshot(screenshot, image: image) }
+            }
+        } catch {
+            pin?.orderFrontRegardless()
+            let title = action == .copy ? "无法复制截图" : "无法钉住截图"
+            showAlert(title: title, message: error.localizedDescription)
+        }
+    }
+
+    private func showPinnedScreenshot(_ screenshot: SelectedScreenshot, image: CGImage) {
+        let pin = PinnedScreenshot(screenshot: screenshot, image: image)
+        pin.onEdit = { [weak self, weak pin] in
+            if let pin { self?.edit(pin) }
+        }
+        pin.onCopy = { [weak self] image in self?.copy(image) }
+        pin.onClose = { [weak self, weak pin] in
+            self?.pinnedScreenshots.removeAll { $0 === pin }
+        }
+        pinnedScreenshots.append(pin)
+        pin.orderFrontRegardless()
+    }
+
+    private func edit(_ pin: PinnedScreenshot) {
+        guard !isPreparing, !selection.isActive, NSApp.modalWindow == nil else { return }
+        let opened = selection.edit(pin.screenshot, near: pin.screen, onCancel: { [weak pin] in
+            pin?.orderFrontRegardless()
+        }) { [weak self, weak pin] screenshot, action in
+            guard let pin else { return }
+            self?.completeCapture(screenshot, action: action, updating: pin)
+        }
+        if opened { pin.orderOut(nil) }
+    }
+
+    private func copy(_ image: CGImage) {
+        do {
             try ScreenCapture.copyToClipboard(image)
         } catch {
             showAlert(title: "无法复制截图", message: error.localizedDescription)
