@@ -4,14 +4,19 @@ import ScreenCaptureKit
 struct DisplaySnapshot {
     let image: CGImage
     let size: CGSize
+    var windows: [WindowSelection.Target] = []
+    var imageFrame: CGRect?
 
-    private var pixelScale: CGSize {
-        CGSize(width: CGFloat(image.width) / size.width, height: CGFloat(image.height) / size.height)
+    var imageBounds: CGRect { imageFrame ?? CGRect(origin: .zero, size: size) }
+
+    var pixelScale: CGSize {
+        CGSize(width: CGFloat(image.width) / imageBounds.width, height: CGFloat(image.height) / imageBounds.height)
     }
 
     func pixelRect(for region: CGRect) -> CGRect {
         let scale = pixelScale
-        return region.applying(CGAffineTransform(scaleX: scale.width, y: scale.height)).integral
+        return region.offsetBy(dx: -imageBounds.minX, dy: -imageBounds.minY)
+            .applying(CGAffineTransform(scaleX: scale.width, y: scale.height)).integral
             .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
     }
 
@@ -33,6 +38,7 @@ struct DisplaySnapshot {
         context.translateBy(x: -pixels.minX, y: CGFloat(cropped.height) + pixels.minY)
         let scale = pixelScale
         context.scaleBy(x: scale.width, y: -scale.height)
+        context.translateBy(x: -imageBounds.minX, y: -imageBounds.minY)
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
@@ -43,12 +49,20 @@ struct DisplaySnapshot {
 }
 
 enum ScreenCapture {
+    struct CapturedDisplay {
+        let frame: CGRect
+        let snapshot: DisplaySnapshot
+    }
+
     static func snapshots(for sizes: [CGDirectDisplayID: CGSize],
                           includingOwnWindows: Bool) async throws -> [CGDirectDisplayID: DisplaySnapshot] {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let excludedApps = includingOwnWindows ? [] : content.applications.filter {
             $0.processID == ProcessInfo.processInfo.processIdentifier
         }
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        let excludedProcess = includingOwnWindows ? nil : ProcessInfo.processInfo.processIdentifier
         var snapshots: [CGDirectDisplayID: DisplaySnapshot] = [:]
         for display in content.displays {
             guard let size = sizes[display.displayID] else { continue }
@@ -60,10 +74,54 @@ enum ScreenCapture {
             configuration.showsCursor = false
             configuration.captureResolution = .best
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-            snapshots[display.displayID] = DisplaySnapshot(image: image, size: size)
+            let windowsOnDisplay = WindowSelection.targets(from: windows, on: CGDisplayBounds(display.displayID),
+                                                           excluding: excludedProcess)
+            snapshots[display.displayID] = DisplaySnapshot(image: image, size: size, windows: windowsOnDisplay)
         }
         guard !snapshots.isEmpty else { throw CaptureError.displayUnavailable }
         return snapshots
+    }
+
+    static func stitchedWindow(_ frame: CGRect, from displays: [CapturedDisplay],
+                               on originatingDisplay: CapturedDisplay) throws -> DisplaySnapshot? {
+        let localPart = frame.intersection(originatingDisplay.frame)
+        let parts = displays.compactMap { display -> (frame: CGRect, display: CapturedDisplay)? in
+            let part = frame.intersection(display.frame)
+            return part.isEmpty ? nil : (part, display)
+        }
+        guard parts.contains(where: { !localPart.contains($0.frame) }) else { return nil }
+
+        let extent = parts.reduce(CGRect.null) { $0.union($1.frame) }
+        let scale = parts.reduce(CGFloat.zero) {
+            max($0, $1.display.snapshot.pixelScale.width, $1.display.snapshot.pixelScale.height)
+        }
+        let width = Int(ceil(extent.width * scale))
+        let height = Int(ceil(extent.height * scale))
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw CaptureError.imageEncodingFailed
+        }
+        context.interpolationQuality = .high
+        context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        let scaleX = CGFloat(width) / extent.width
+        let scaleY = CGFloat(height) / extent.height
+        for part in parts {
+            let display = part.display
+            let local = part.frame.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+            guard let image = display.snapshot.image.cropping(to: display.snapshot.pixelRect(for: local)) else {
+                throw CaptureError.imageEncodingFailed
+            }
+            let left = ((part.frame.minX - extent.minX) * scaleX).rounded()
+            let right = ((part.frame.maxX - extent.minX) * scaleX).rounded()
+            let bottom = ((extent.maxY - part.frame.maxY) * scaleY).rounded()
+            let top = ((extent.maxY - part.frame.minY) * scaleY).rounded()
+            context.draw(image, in: CGRect(x: left, y: bottom, width: right - left, height: top - bottom))
+        }
+        guard let image = context.makeImage() else { throw CaptureError.imageEncodingFailed }
+        let canvas = originatingDisplay.snapshot.size
+        return DisplaySnapshot(image: image, size: canvas,
+                               imageFrame: WindowSelection.previewFrame(for: extent.size, in: canvas))
     }
 
     @MainActor
