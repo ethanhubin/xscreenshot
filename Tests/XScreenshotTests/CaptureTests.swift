@@ -24,7 +24,17 @@ func cropAndMarkupShareRetinaCoordinates() throws {
     let line = Markup(tool: .line, color: .red, points: [CGPoint(x: 4, y: 8), CGPoint(x: 18, y: 8)])
 
     let crop = NSBitmapImageRep(cgImage: try snapshot.export(region: region, markup: []))
-    let marked = NSBitmapImageRep(cgImage: try snapshot.export(region: region, markup: [line]))
+    let editor = SelectionView(snapshot: snapshot, selectedRegion: region, markup: [line])
+    let toolbar = try #require(editor.subviews.compactMap { $0 as? EditorToolbar }.first)
+    var exportedImage: CGImage?
+    editor.onSave = { rect, markup in exportedImage = try? snapshot.export(region: rect, markup: markup) }
+    toolbar.onSave?()
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try ScreenCapture.writePNG(try #require(exportedImage), to: url)
+    let data = try Data(contentsOf: url)
+    #expect(Array(data.prefix(8)) == [137, 80, 78, 71, 13, 10, 26, 10])
+    let marked = try #require(NSBitmapImageRep(data: data))
     #expect(marked.pixelsWide == 44)
     #expect(marked.pixelsHigh == 36)
     let corner = try #require(crop.colorAt(x: 0, y: 0))
@@ -319,11 +329,14 @@ func selectionShowsTheEditorBeforeItCanConfirm() throws {
     let tools = try #require(toolsPanel.subviews.first as? NSStackView)
     let palette = try #require(palettePanel.subviews.first as? NSStackView)
     let toolButtons = tools.arrangedSubviews.compactMap { $0 as? NSButton }
-    #expect(toolButtons.count == EditorTool.allCases.count + 4)
+    #expect(toolButtons.count == EditorTool.allCases.count + 5)
     let penButton = try #require(toolButtons.first { $0.toolTip?.hasPrefix(EditorTool.pen.title) == true })
     let pencil = try #require(penButton.image)
     #expect(pencil.isTemplate && pencil.size == CGSize(width: 18, height: 18))
-    #expect(toolbar.bounds.width == 384)
+    let saveButton = try #require(toolButtons.first { $0.toolTip?.hasPrefix("保存为 PNG") == true })
+    #expect(saveButton.keyEquivalent == "s")
+    #expect(saveButton.keyEquivalentModifierMask == .command)
+    #expect(toolbar.bounds.width == 418)
     #expect(toolbar.bounds.height == toolsPanel.frame.height)
     #expect(palettePanel.isHidden)
     let lineButton = try #require(toolButtons.first { $0.toolTip?.hasPrefix(EditorTool.line.title) == true })
@@ -486,6 +499,39 @@ func pinButtonCompletesTheSelectedRegionWithEditableAnnotations() throws {
 
 @Test
 @MainActor
+func cancelledSaveRestoresTheEditorForAnotherSave() throws {
+    let screen = try #require(NSScreen.main)
+    let (_, _, snapshot) = try makeAnnotationCapture(tool: .line)
+    let region = CGRect(x: 20, y: 30, width: 120, height: 80)
+    let frame = CGRect(origin: screen.visibleFrame.origin, size: region.size)
+    let line = Markup(tool: .line, color: .red, points: [region.origin, CGPoint(x: 100, y: 80)])
+    let screenshot = SelectedScreenshot(snapshot: snapshot, region: region, markup: [line], screenRect: frame)
+    let selection = AreaSelection()
+    defer { selection.cancel() }
+    var attempts: [SelectedScreenshot] = []
+    let opened = selection.edit(screenshot, at: frame, on: screen, onCancel: {}) { capture, action in
+        #expect(action == .savePNG)
+        attempts.append(capture)
+        return attempts.count == 2
+    }
+    try #require(opened)
+    let panel = try #require(NSApp.windows.first { $0.isVisible && $0.contentView is SelectionView })
+    let view = try #require(panel.contentView as? SelectionView)
+    let toolbar = try #require(view.subviews.compactMap { $0 as? EditorToolbar }.first)
+    toolbar.onSave?()
+    #expect(selection.isActive)
+    #expect(panel.isVisible)
+    toolbar.onSave?()
+    try #require(attempts.count == 2)
+    #expect(attempts[0].markup.count == 1)
+    #expect(attempts[1].markup == attempts[0].markup)
+    #expect(attempts[1].region == attempts[0].region)
+    #expect(!selection.isActive)
+    #expect(!panel.isVisible)
+}
+
+@Test
+@MainActor
 func movedPinEditsInPlaceWithTheToolbarInsideItsCurrentDisplay() throws {
     let context = try #require(CGContext(data: nil, width: 1000, height: 800, bitsPerComponent: 8, bytesPerRow: 0,
                                         space: CGColorSpaceCreateDeviceRGB(),
@@ -536,12 +582,14 @@ func pinnedScreenshotMenuUsesCurrentImageAndEditsKeepTheDraggedPosition() throws
     #expect(!pin.hidesOnDeactivate)
     let imageView = try #require(pin.contentView as? NSImageView)
     let menu = try #require(imageView.menu)
-    #expect(menu.items.map(\.title) == ["编辑", "拷贝", "关闭"])
+    #expect(menu.items.map(\.title) == ["编辑", "拷贝", "保存为 PNG 图片…", "关闭"])
 
     var editing = false
+    var savedImage: CGImage?
     var copiedImage: CGImage?
     var closed = false
     pin.onEdit = { editing = true }
+    pin.onSave = { savedImage = $0 }
     pin.onCopy = { copiedImage = $0 }
     pin.onClose = { closed = true }
     func choose(_ title: String) throws {
@@ -563,6 +611,9 @@ func pinnedScreenshotMenuUsesCurrentImageAndEditsKeepTheDraggedPosition() throws
     try choose("拷贝")
     #expect(copiedImage?.width == 160)
     #expect(copiedImage?.height == 100)
+    try choose("保存为 PNG 图片…")
+    #expect(savedImage?.width == 160)
+    #expect(savedImage?.height == 100)
     try choose("关闭")
     #expect(closed)
 }

@@ -40,6 +40,7 @@ final class EditorToolbar: NSView {
     var onColor: ((MarkupColor) -> Void)?
     var onUndo: (() -> Void)?
     var onCancel: (() -> Void)?
+    var onSave: (() -> Void)?
     var onPin: (() -> Void)?
     var onConfirm: (() -> Void)?
 
@@ -74,6 +75,10 @@ final class EditorToolbar: NSView {
         undoButton = makeButton("arrow.uturn.backward", title: "撤销（⌘Z）", action: #selector(undo))
         tools.addArrangedSubview(undoButton)
         tools.addArrangedSubview(makeButton("xmark", title: "取消（Esc）", action: #selector(cancel)))
+        let saveButton = makeButton("square.and.arrow.down", title: "保存为 PNG 图片…（⌘S）", action: #selector(savePNG))
+        saveButton.keyEquivalent = "s"
+        saveButton.keyEquivalentModifierMask = .command
+        tools.addArrangedSubview(saveButton)
         let pinTitle = editingPinnedScreenshot ? "保存并钉住" : "钉住"
         tools.addArrangedSubview(makeButton("pin", title: pinTitle, action: #selector(pin)))
         let confirmTitle = editingPinnedScreenshot ? "保存并拷贝（↩）" : "确认并复制（↩）"
@@ -243,6 +248,7 @@ final class EditorToolbar: NSView {
 
     @objc private func undo() { onUndo?() }
     @objc private func cancel() { onCancel?() }
+    @objc private func savePNG() { onSave?() }
     @objc private func pin() { onPin?() }
     @objc private func confirm() { onConfirm?() }
 }

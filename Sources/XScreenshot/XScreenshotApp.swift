@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import ServiceManagement
+import UniformTypeIdentifiers
 
 @main
 @MainActor
@@ -212,7 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             selection.begin(snapshots: snapshots, onFailure: { [weak self] error in
                 self?.showAlert(title: "截图失败", message: error.localizedDescription)
             }) { [weak self] screenshot, action in
-                self?.completeCapture(screenshot, action: action)
+                self?.completeCapture(screenshot, action: action) ?? true
             }
         case .failure(let error):
             if CGPreflightScreenCaptureAccess() {
@@ -224,23 +225,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func completeCapture(_ screenshot: SelectedScreenshot, action: AreaSelection.Action,
-                                 updating pin: PinnedScreenshot? = nil) {
+                                 updating pin: PinnedScreenshot? = nil) -> Bool {
         do {
             let image = try screenshot.export()
+            if action == .savePNG, !savePNG(image) { return false }
             if let pin {
                 pin.update(screenshot: screenshot, image: image)
                 pin.orderFrontRegardless()
             }
             switch action {
+            case .savePNG: break
             case .copy: copy(image)
             case .pin:
                 if pin == nil { showPinnedScreenshot(screenshot, image: image) }
             }
         } catch {
-            pin?.orderFrontRegardless()
-            let title = action == .copy ? "无法复制截图" : "无法钉住截图"
+            let title = switch action {
+            case .copy: "无法复制截图"
+            case .pin: "无法钉住截图"
+            case .savePNG: "无法保存 PNG 图片"
+            }
+            if action != .savePNG { pin?.orderFrontRegardless() }
             showAlert(title: title, message: error.localizedDescription)
+            return action != .savePNG
         }
+        return true
     }
 
     private func showPinnedScreenshot(_ screenshot: SelectedScreenshot, image: CGImage) {
@@ -248,6 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pin.onEdit = { [weak self, weak pin] in
             if let pin { self?.edit(pin) }
         }
+        pin.onSave = { [weak self] image in _ = self?.savePNG(image) }
         pin.onCopy = { [weak self] image in self?.copy(image) }
         pin.onClose = { [weak self, weak pin] in
             self?.pinnedScreenshots.removeAll { $0 === pin }
@@ -261,10 +271,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let opened = selection.edit(pin.screenshot, at: pin.frame, on: pin.screen, onCancel: { [weak pin] in
             pin?.orderFrontRegardless()
         }) { [weak self, weak pin] screenshot, action in
-            guard let pin else { return }
-            self?.completeCapture(screenshot, action: action, updating: pin)
+            guard let pin else { return true }
+            return self?.completeCapture(screenshot, action: action, updating: pin) ?? true
         }
         if opened { pin.orderOut(nil) }
+    }
+
+    private func savePNG(_ image: CGImage) -> Bool {
+        let panel = NSSavePanel()
+        panel.title = "保存为 PNG 图片"
+        panel.allowedContentTypes = [.png]
+        panel.canCreateDirectories = true
+        let timestamp = DateFormatter()
+        timestamp.locale = Locale(identifier: "en_US_POSIX")
+        timestamp.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        panel.nameFieldStringValue = "截图 \(timestamp.string(from: Date())).png"
+        NSApp.activate()
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        do {
+            try ScreenCapture.writePNG(image, to: url)
+            return true
+        } catch {
+            showAlert(title: "无法保存 PNG 图片", message: error.localizedDescription)
+            return false
+        }
     }
 
     private func copy(_ image: CGImage) {
