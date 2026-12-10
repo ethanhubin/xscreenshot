@@ -24,7 +24,7 @@ struct SelectedScreenshot {
 @MainActor
 final class AreaSelection {
     enum Action {
-        case copy, pin
+        case copy, pin, savePNG
     }
 
     private var panels: [SelectionPanel] = []
@@ -43,7 +43,7 @@ final class AreaSelection {
 
     func begin(snapshots: [CGDirectDisplayID: DisplaySnapshot],
                onFailure: @escaping (Error) -> Void,
-               onComplete: @escaping (SelectedScreenshot, Action) -> Void) {
+               onComplete: @escaping (SelectedScreenshot, Action) -> Bool) {
         let displays = NSScreen.screens.compactMap { screen -> (NSScreen, ScreenCapture.CapturedDisplay)? in
             guard let id = screen.captureDisplayID, let snapshot = snapshots[id] else { return nil }
             return (screen, ScreenCapture.CapturedDisplay(frame: CGDisplayBounds(id), snapshot: snapshot))
@@ -98,7 +98,7 @@ final class AreaSelection {
 
     func edit(_ screenshot: SelectedScreenshot, at pinFrame: CGRect, on pinScreen: NSScreen?,
               onCancel: @escaping () -> Void,
-              onComplete: @escaping (SelectedScreenshot, Action) -> Void) -> Bool {
+              onComplete: @escaping (SelectedScreenshot, Action) -> Bool) -> Bool {
         guard !isActive, let screen = pinScreen ?? NSScreen.main else { return false }
         let visible = screen.visibleFrame
         let viewport = visible.union(pinFrame.insetBy(dx: -6, dy: -6))
@@ -142,17 +142,26 @@ final class AreaSelection {
     }
 
     private func connect(_ view: SelectionView, to snapshot: DisplaySnapshot, on panel: SelectionPanel,
-                         onComplete: @escaping (SelectedScreenshot, Action) -> Void) {
+                         onComplete: @escaping (SelectedScreenshot, Action) -> Bool) {
         view.onCancel = { [weak self] in self?.cancel() }
         let complete: (CGRect, [Markup], Action) -> Void = { [weak self, weak view, weak panel] region, markup, action in
             guard let self, let view, let panel else { return }
             let frame = panel.convertToScreen(view.convert(region, to: nil))
             let screenshot = SelectedScreenshot(snapshot: snapshot, region: region, markup: markup,
                                                 screenRect: frame)
-            dismiss()
-            onComplete(screenshot, action)
+            for overlay in panels { overlay.orderOut(nil) }
+            let finished = onComplete(screenshot, action)
+            guard panels.contains(panel) else { return }
+            if finished {
+                dismiss()
+            } else {
+                for overlay in panels { overlay.orderFrontRegardless() }
+                panel.makeKeyAndOrderFront(nil)
+                panel.makeFirstResponder(view)
+            }
         }
         view.onConfirm = { region, markup in complete(region, markup, .copy) }
+        view.onSave = { region, markup in complete(region, markup, .savePNG) }
         view.onPin = { region, markup in complete(region, markup, .pin) }
     }
 }

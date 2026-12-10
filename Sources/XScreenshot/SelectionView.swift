@@ -7,6 +7,7 @@ final class SelectionView: NSView {
     var onWindowSelected: ((WindowSelection.Target) -> Bool)?
     var onWindowHovered: ((CGRect?) -> Void)?
     var onCancel: (() -> Void)?
+    var onSave: ((CGRect, [Markup]) -> Void)?
     var onPin: ((CGRect, [Markup]) -> Void)?
     var onConfirm: ((CGRect, [Markup]) -> Void)?
     var allowsEditing = true {
@@ -95,6 +96,10 @@ final class SelectionView: NSView {
         toolbar.onColor = { [weak self] in self?.chooseColor($0) }
         toolbar.onUndo = { [weak self] in self?.undo() }
         toolbar.onCancel = { [weak self] in self?.onCancel?() }
+        toolbar.onSave = { [weak self] in
+            guard let self else { return }
+            complete(using: onSave)
+        }
         toolbar.onPin = { [weak self] in
             guard let self else { return }
             complete(using: onPin)

@@ -3,6 +3,7 @@ import AppKit
 @MainActor
 final class PinnedScreenshot: NSPanel {
     var onEdit: (() -> Void)?
+    var onSave: ((CGImage) -> Void)?
     var onCopy: ((CGImage) -> Void)?
     var onClose: (() -> Void)?
 
@@ -28,7 +29,7 @@ final class PinnedScreenshot: NSPanel {
         imageView.setAccessibilityLabel("钉住的截图")
         let menu = NSMenu()
         for (title, action) in [("编辑", #selector(editImage)), ("拷贝", #selector(copyImage)),
-                                ("关闭", #selector(closeImage))] {
+                                ("保存为 PNG 图片…", #selector(saveImage)), ("关闭", #selector(closeImage))] {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
             menu.addItem(item)
@@ -52,6 +53,7 @@ final class PinnedScreenshot: NSPanel {
         imageView.image = NSImage(cgImage: renderedImage, size: frame.size)
     }
 
+    @objc private func saveImage() { onSave?(renderedImage) }
     @objc private func editImage() { onEdit?() }
     @objc private func copyImage() { onCopy?(renderedImage) }
 

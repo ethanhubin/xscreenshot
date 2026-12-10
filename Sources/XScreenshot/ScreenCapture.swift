@@ -125,11 +125,23 @@ enum ScreenCapture {
     }
 
     @MainActor
-    static func copyToClipboard(_ image: CGImage) throws {
+    private static func pngData(for image: CGImage) throws -> Data {
         let bitmap = NSBitmapImageRep(cgImage: image)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else {
+            throw CaptureError.imageEncodingFailed
+        }
+        return data
+    }
+
+    @MainActor
+    static func writePNG(_ image: CGImage, to url: URL) throws {
+        try pngData(for: image).write(to: url, options: .atomic)
+    }
+
+    @MainActor
+    static func copyToClipboard(_ image: CGImage) throws {
         let item = NSPasteboardItem()
-        guard let data = bitmap.representation(using: .png, properties: [:]),
-              item.setData(data, forType: .png) else {
+        guard item.setData(try pngData(for: image), forType: .png) else {
             throw CaptureError.imageEncodingFailed
         }
 
